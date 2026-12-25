@@ -119,6 +119,8 @@ private:
         return num_new_pipelines > 0;
     }
 
+    void SaveDriverPipelineCache();
+
 private:
     const Instance& instance;
     Scheduler& scheduler;

@@ -1239,6 +1239,8 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
                src/video_core/texture_cache/image_view.h
                src/video_core/texture_cache/sampler.cpp
                src/video_core/texture_cache/sampler.h
+               src/video_core/texture_cache/custom_texture_replacer.cpp
+               src/video_core/texture_cache/custom_texture_replacer.h
                src/video_core/texture_cache/texture_cache.cpp
                src/video_core/texture_cache/texture_cache.h
                src/video_core/texture_cache/tile_manager.cpp
@@ -1345,6 +1347,10 @@ add_executable(shadps4
     ${EMULATOR}
     ${SHADNET}
     src/main.cpp
+    src/launcher/jojo_game_detector.h
+    src/launcher/jojo_game_detector.cpp
+    src/launcher/jojo_patches.h
+    src/launcher/jojo_patches.cpp
     src/launcher/jojo_launcher.h
     src/launcher/jojo_launcher.cpp
     src/emulator.cpp
@@ -1427,18 +1433,20 @@ endif()
 
 if (WIN32)
     target_link_libraries(shadps4 PRIVATE mincore wepoll wbemuuid)
-    target_include_directories(shadps4 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/steamworks/public")
-    target_link_libraries(shadps4 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/steamworks/steam_api64.lib")
-    add_custom_command(TARGET shadps4 POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/steamworks/steam_api64.dll"
-        $<TARGET_FILE_DIR:shadps4>
-    )
-    add_custom_command(TARGET shadps4 POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        "${CMAKE_CURRENT_SOURCE_DIR}/steam_appid.txt"
-        $<TARGET_FILE_DIR:shadps4>
-    )
+    if (EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/steamworks/steam_api64.dll")
+        add_custom_command(TARGET shadps4 POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_CURRENT_SOURCE_DIR}/third_party/steamworks/steam_api64.dll"
+            $<TARGET_FILE_DIR:shadps4>
+        )
+    endif()
+    if (EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/steam_appid.txt")
+        add_custom_command(TARGET shadps4 POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_CURRENT_SOURCE_DIR}/steam_appid.txt"
+            $<TARGET_FILE_DIR:shadps4>
+        )
+    endif()
 
     if (MSVC)
         # MSVC likes putting opinions on what people can use, disable:
@@ -1477,7 +1485,7 @@ if (WIN32)
     if (MSVC)
         target_link_options(shadps4 PRIVATE /BASE:0x700000000000)
         target_link_options(shadps4 PRIVATE /OPT:REF /OPT:ICF /INCREMENTAL:NO)
-        target_compile_options(shadps4 PRIVATE /clang:-ffile-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}=. /clang:-ffile-prefix-map=D:/Games/jjba\ EoH=. /clang:-ffile-prefix-map=C:/Users/khaled=.)
+        target_compile_options(shadps4 PRIVATE /clang:-ffile-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}=.)
     else()
         target_link_options(shadps4 PRIVATE -Wl,--image-base=0x700000000000)
     endif()

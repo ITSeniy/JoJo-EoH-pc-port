@@ -710,6 +710,7 @@ s32 PS4_SYSV_ABI sceNpGetState(Libraries::UserService::OrbisUserServiceUserId us
         }
     }
     if (Libraries::Network::SteamworksHLE::Instance().IsActive()) {
+        Libraries::Network::SteamworksHLE::Instance().NotifyNpReady();
         *state = OrbisNpState::SignedIn;
         return ORBIS_OK;
     }

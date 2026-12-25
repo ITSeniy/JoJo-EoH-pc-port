@@ -185,27 +185,37 @@ int PS4_SYSV_ABI sceNetCtlGetInfo(int code, OrbisNetCtlInfo* info) {
                          : ORBIS_NET_CTL_LINK_DISCONNECTED;
         break;
     case ORBIS_NET_CTL_INFO_IP_ADDRESS: {
-        strcpy(info->ip_address, "10.0.0.1"); // Virtual SDR peer IP to prevent leaking real player IP
+        const std::string vip =
+            Libraries::Network::SteamworksHLE::Instance().GetLocalVirtualIpString();
+        std::snprintf(info->ip_address, sizeof(info->ip_address), "%s", vip.c_str());
         break;
     }
     case ORBIS_NET_CTL_INFO_NETMASK: {
+        if (Libraries::Network::SteamworksHLE::Instance().IsActive()) {
+            std::snprintf(info->netmask, sizeof(info->netmask), "255.255.0.0");
+            break;
+        }
         auto success = netinfo->RetrieveNetmask();
         if (success) {
             strncpy(info->netmask, netinfo->GetNetmask().data(), sizeof(info->netmask));
             LOG_DEBUG(Lib_NetCtl, "netmask: {}", info->netmask);
         } else {
-            LOG_WARNING(Lib_NetCtl, "netmask: failed to retrieve");
+            std::snprintf(info->netmask, sizeof(info->netmask), "255.255.0.0");
         }
         break;
     }
     case ORBIS_NET_CTL_INFO_DEFAULT_ROUTE: {
+        if (Libraries::Network::SteamworksHLE::Instance().IsActive()) {
+            std::snprintf(info->default_route, sizeof(info->default_route), "10.244.0.1");
+            break;
+        }
         auto success = netinfo->RetrieveDefaultGateway();
         if (success) {
             strncpy(info->default_route, netinfo->GetDefaultGateway().data(),
                     sizeof(info->default_route));
             LOG_DEBUG(Lib_NetCtl, "default gateway: {}", info->default_route);
         } else {
-            LOG_WARNING(Lib_NetCtl, "default gateway: failed to retrieve");
+            std::snprintf(info->default_route, sizeof(info->default_route), "10.244.0.1");
         }
         break;
     }
@@ -271,7 +281,7 @@ int PS4_SYSV_ABI sceNetCtlGetNatInfo(OrbisNetCtlNatInfo* nat_info) {
     auto* netinfo = Common::Singleton<NetUtil::NetUtilInternal>::Instance();
     nat_info->nat_type = 1; // Open NAT (Type 1) for seamless Steamworks P2P / SDR routing
     nat_info->stun_status = 1;
-    nat_info->mapped_addr = inet_addr("10.0.0.1");
+    nat_info->mapped_addr = Libraries::Network::SteamworksHLE::Instance().GetLocalVirtualIp();
 
     LOG_DEBUG(Lib_NetCtl, "stun_status={} nat_type={} mapped_addr={:#x}", nat_info->stun_status,
               nat_info->nat_type, nat_info->mapped_addr);

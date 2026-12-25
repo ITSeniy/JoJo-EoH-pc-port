@@ -9,6 +9,7 @@
 #include "core/libraries/ajm/ajm_batch.h"
 
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <tuple>
 
@@ -111,6 +112,7 @@ private:
     AjmSidebandResampleParameters m_resample_parameters{};
     u32 m_total_samples{};
     std::unique_ptr<AjmCodec> m_codec;
+    std::mutex m_mutex;
 };
 
 } // namespace Libraries::Ajm

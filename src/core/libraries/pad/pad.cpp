@@ -157,7 +157,8 @@ int PS4_SYSV_ABI scePadGetControllerInformation(s32 handle, OrbisPadControllerIn
     if (EmulatorSettings.IsUsingSpecialPad()) {
         pInfo->deviceClass = (OrbisPadDeviceClass)EmulatorSettings.GetSpecialPadClass();
     }
-    LOG_INFO(Lib_Pad, "[Pad] scePadGetControllerInformation handle={}: connected=true, deviceClass=Standard", handle);
+    LOG_DEBUG(Lib_Pad, "c: {} cc: {}, ct: {}, dc: {}", pInfo->connected, pInfo->connectedCount,
+              pInfo->connectionType, std::to_underlying(pInfo->deviceClass));
     return ORBIS_OK;
 }
 
@@ -261,9 +262,8 @@ int PS4_SYSV_ABI scePadGetVersionInfo() {
 }
 
 int PS4_SYSV_ABI scePadInit() {
-    LOG_INFO(Lib_Pad, "scePadInit called");
+    LOG_DEBUG(Lib_Pad, "scePadInit called");
     g_initialized = true;
-    Common::Singleton<GameControllers>::Instance()->TryOpenSDLControllers();
     return ORBIS_OK;
 }
 
@@ -426,15 +426,6 @@ int ProcessStates(OrbisPadData* pData, const Input::State* states, s32 num) {
         pData[i].deviceUniqueDataLen = 0;
     }
 
-    static u32 s_last_game_buttons = 0;
-    u32 cur_buttons = std::to_underlying(pData[0].buttons);
-    if (cur_buttons != s_last_game_buttons) {
-        if (cur_buttons != 0) {
-            LOG_INFO(Lib_Pad, "[Lib.Pad] Game received buttons: 0x{:08X}", cur_buttons);
-        }
-        s_last_game_buttons = cur_buttons;
-    }
-
     return num;
 }
 
@@ -455,17 +446,6 @@ int PS4_SYSV_ABI scePadRead(s32 handle, OrbisPadData* pData, s32 num) {
         return ORBIS_PAD_ERROR_INVALID_HANDLE;
     }
     auto& controller = *controller_ptr;
-
-    if (controller.m_sdl_gamepad == nullptr) {
-        static u64 s_last_hotplug = 0;
-        u64 now = SDL_GetTicks();
-        if (now - s_last_hotplug > 500) {
-            s_last_hotplug = now;
-            Common::Singleton<GameControllers>::Instance()->TryOpenSDLControllers();
-        }
-    }
-
-    controller.PollDirectHardware();
 
     std::array<Input::State, ORBIS_PAD_MAX_DATA_NUM> states;
     const int ret_num = controller.ReadStates(states.data(), num);

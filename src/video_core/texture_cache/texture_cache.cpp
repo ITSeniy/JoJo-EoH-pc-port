@@ -11,12 +11,14 @@
 #include "common/hash.h"
 #include "core/emulator_settings.h"
 #include "core/memory.h"
+#include "launcher/jojo_launcher.h"
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/page_manager.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
+#include "video_core/texture_cache/custom_texture_replacer.h"
 #include "video_core/texture_cache/host_compatibility.h"
 #include "video_core/texture_cache/texture_cache.h"
 #include "video_core/texture_cache/tile_manager.h"
@@ -916,6 +918,38 @@ void TextureCache::RefreshImage(Image& image) {
 
     scheduler.EndRendering();
 
+    const bool can_replace_ui =
+        num_layers == 1 && !image.info.props.is_volume && !image.info.props.is_depth &&
+        False(image.flags & ImageFlagBits::GpuModified) && !image.usage.render_target &&
+        !image.usage.depth_target && !image.usage.storage &&
+        CustomTextures::IsFormatReplaceable(image.info.pixel_format) &&
+        image.info.guest_address != 0 && image.info.guest_size > 0;
+
+    if (can_replace_ui) {
+        const u64 full_hash =
+            HashBackingMemory(image.info.guest_address, image.info.guest_size);
+        CustomTextures::MaybeDumpUiTexture(image, full_hash);
+        if (CustomTextures::HasAnyReplacement(full_hash)) {
+            custom_prompt_images.emplace(slot_images.GetSlotId(image));
+            CustomTextures::EncodedMipChain custom_chain;
+            if (CustomTextures::BuildReplacementUpload(image, full_hash, image_copies,
+                                                       custom_chain) &&
+                !custom_chain.bytes.empty()) {
+                const auto staging = runtime.GetStagingPool().Request(
+                    custom_chain.bytes.size(), MemoryType::HostUncached, 16);
+                std::memcpy(staging.mapped, custom_chain.bytes.data(),
+                            custom_chain.bytes.size());
+                staging.Flush();
+                for (auto& copy : custom_chain.copies) {
+                    copy.bufferOffset += staging.offset;
+                }
+                runtime.UploadImage(&image, staging.buffer, custom_chain.copies);
+                image.flags &= ~(ImageFlagBits::Dirty | ImageFlagBits::MaybeCpuDirty);
+                return;
+            }
+        }
+    }
+
     const auto [in_buffer, in_offset] =
         buffer_cache.ObtainBufferForImage(image.info.guest_address, image.info.guest_size);
     const auto [buffer, offset] = tile_manager.DetileImage(in_buffer, in_offset, image.info);
@@ -1231,6 +1265,15 @@ void TextureCache::GarbageCollectSamplers() {
 }
 
 void TextureCache::RunGarbageCollector() {
+    const u64 prompt_epoch = JoJoLauncher::GetPromptStyleEpoch();
+    if (prompt_epoch != last_prompt_epoch) {
+        last_prompt_epoch = prompt_epoch;
+        for (const ImageId id : custom_prompt_images) {
+            if (slot_images.IsAllocated(id)) {
+                slot_images[id].flags |= ImageFlagBits::CpuDirty;
+            }
+        }
+    }
     GarbageCollectImages();
     GarbageCollectSamplers();
     ++gc_tick;
@@ -1263,6 +1306,7 @@ void TextureCache::DeleteImage(ImageId image_id) {
             download_images.erase(image_id);
         }
     }
+    custom_prompt_images.erase(image_id);
 
     // Reclaim image and any image views it references.
     scheduler.DeferOperation([this, image_id] {

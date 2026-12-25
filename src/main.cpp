@@ -13,7 +13,6 @@
 #include <SDL3/SDL_messagebox.h>
 #include <fmt/format.h>
 #include <fmt/ranges.h>
-#include "steam/steam_api.h"
 
 #include "common/arch.h"
 #include "common/key_manager.h"
@@ -28,6 +27,7 @@
 #include "core/user_settings.h"
 #include "emulator.h"
 #include "imgui/big_picture/big_picture.h"
+#include "launcher/jojo_game_detector.h"
 #include "launcher/jojo_launcher.h"
 
 #ifdef _WIN32
@@ -40,29 +40,17 @@ int main(int argc, char* argv[]) {
 #ifdef _WIN32
     SetConsoleOutputCP(CP_UTF8);
 
-    // Auto-generate steam_appid.txt if missing
     if (!std::filesystem::exists("steam_appid.txt")) {
         std::ofstream f("steam_appid.txt");
         if (f.is_open()) {
             f << "480\n";
         }
     }
-
-    // Mandatory Steam Check at Startup: Steam must be running
-    if (!SteamAPI_IsSteamRunning() || !SteamAPI_Init()) {
-        MessageBoxA(nullptr,
-            "Steam must be running in the background to launch JoJo's Bizarre Adventure: Eyes of Heaven and use Online Multiplayer. Please open Steam and try again.",
-            "JoJo EoH - Steam Required", MB_ICONERROR | MB_OK);
-        return 1;
-    }
-
-    _putenv("SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD=1");
-    _putenv("SDL_GAMECONTROLLER_IGNORE_DEVICES=");
-    _putenv("SDL_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT=");
 #endif
+    SDL_SetHint("SDL_JOYSTICK_ALLOW_STEAM_VIRTUAL_GAMEPAD", "1");
     SDL_SetHint("SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD", "1");
-    SDL_SetHint("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", "1");
-    SDL_SetHint("SDL_XINPUT_ENABLED", "1");
+    SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+    SDL_SetHint(SDL_HINT_XINPUT_ENABLED, "1");
 
 #if defined(__APPLE__) && defined(ARCH_X86_64)
     // KosmicKrisp only supports Apple Silicon. Check that we are not running on an Intel Mac.
@@ -191,6 +179,11 @@ int main(int argc, char* argv[]) {
         if (!launch_res.should_launch_game || launch_res.exit_requested) {
             return 0;
         }
+    } else {
+        const auto quickDetected = JoJoLauncher::DetectGameInstallation(
+            argc > 0 ? std::filesystem::path(argv[0]) : std::filesystem::path{},
+            gamePath.value_or(""));
+        JoJoLauncher::ApplySavedSettings(quickDetected.title_id);
     }
 
     if (bigPicture) {
@@ -212,43 +205,38 @@ int main(int argc, char* argv[]) {
         return 0;
     }
 
-    const std::filesystem::path defaultGamePath = std::filesystem::current_path() / "game_data/CUSA04909/eboot.bin";
+    if (!gamePath.has_value() && !gameArgs.empty()) {
+        gamePath = gameArgs.front();
+        gameArgs.erase(gameArgs.begin());
+    }
+
+    const auto detectedGame = JoJoLauncher::DetectGameInstallation(
+        argc > 0 ? std::filesystem::path(argv[0]) : std::filesystem::path{},
+        gamePath.value_or(""));
+
     if (!gamePath.has_value()) {
-        if (!gameArgs.empty()) {
-            gamePath = gameArgs.front();
-            gameArgs.erase(gameArgs.begin());
-        } else if (std::filesystem::exists(defaultGamePath)) {
-            gamePath = defaultGamePath.string();
+        if (detectedGame.found) {
+            gamePath = Common::FS::PathToUTF8String(detectedGame.eboot_path);
         } else {
-            auto rel_path = std::filesystem::current_path() / "game_data/CUSA04909/eboot.bin";
-            auto exe_rel_path = std::filesystem::path(argv[0]).parent_path() / "game_data/CUSA04909/eboot.bin";
-            if (std::filesystem::exists(rel_path)) {
-                gamePath = rel_path.string();
-            } else if (std::filesystem::exists(exe_rel_path)) {
-                gamePath = exe_rel_path.string();
-            } else {
-                gamePath = defaultGamePath.string();
-            }
+            SDL_ShowSimpleMessageBox(
+                SDL_MESSAGEBOX_ERROR, "JoJo EoH - Game Files Not Found",
+                "Could not find JoJo's Bizarre Adventure: Eyes of Heaven game files.\n\n"
+                "Place your dumped game folder (CUSA04909, CUSA03027, or CUSA02631) containing "
+                "eboot.bin and sce_sys/ inside the 'game_data/' directory.",
+                nullptr);
+            return 1;
         }
     }
 
-    // Auto-detect and mount extracted DLC folders from game_data/CUSA04909
-    const std::filesystem::path dlcSearchDir = std::filesystem::current_path() / "game_data/CUSA04909";
-    if (std::filesystem::exists(dlcSearchDir)) {
-        int dlcIndex = 0;
-        std::error_code ec;
-        for (const auto& entry : std::filesystem::directory_iterator(dlcSearchDir, ec)) {
-            if (!entry.is_directory()) continue;
-            auto sfoPath = entry.path() / "sce_sys" / "param.sfo";
-            if (std::filesystem::exists(sfoPath)) {
-                std::string folderName = entry.path().filename().string();
-                std::string guestMountIdx = fmt::format("/addcont{}", dlcIndex++);
-                std::string guestMountName = fmt::format("/addcont/{}", folderName);
-                mounts.push_back({entry.path(), guestMountIdx});
-                mounts.push_back({entry.path(), guestMountName});
-                LOG_INFO(Debug, "Auto-mounting DLC folder '{}' to {} and {}", folderName, guestMountIdx, guestMountName);
-            }
-        }
+    int dlcIndex = 0;
+    for (const auto& dlcDir : detectedGame.dlc_dirs) {
+        const std::string folderName = dlcDir.filename().string();
+        const std::string guestMountIdx = fmt::format("/addcont{}", dlcIndex++);
+        const std::string guestMountName = fmt::format("/addcont/{}", folderName);
+        mounts.push_back({dlcDir, guestMountIdx});
+        mounts.push_back({dlcDir, guestMountName});
+        LOG_INFO(Debug, "Auto-mounting DLC folder '{}' to {} and {}", folderName, guestMountIdx,
+                 guestMountName);
     }
 
     // ---- Apply flags ----

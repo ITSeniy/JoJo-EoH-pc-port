@@ -122,6 +122,9 @@ void InstallKernelIntegration() {
             },
         .public_addr =
             [] {
+                if (Libraries::Network::SteamworksHLE::Instance().IsActive()) {
+                    return Libraries::Network::SteamworksHLE::Instance().GetLocalVirtualIp();
+                }
                 // Prefer the router's answer over the NP server's.
                 if (const u32 upnp = UPnPClient::Instance().GetExternalIp(); upnp != 0) {
                     return upnp;

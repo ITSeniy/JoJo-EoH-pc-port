@@ -201,6 +201,12 @@ void Transport::ThreadMain() {
         {
             std::scoped_lock lock{mutex_};
             deadline = EarliestDeadline();
+            if (config_.virtual_recv) {
+                const auto poll_cap = Clock::now() + std::chrono::milliseconds(2);
+                if (!deadline || poll_cap < *deadline) {
+                    deadline = poll_cap;
+                }
+            }
             sleeping_until_ = deadline.value_or(Clock::time_point::max());
         }
         const auto result = Host::WaitOne(socket_, Host::Readable, kick_, deadline);
@@ -224,6 +230,16 @@ void Transport::ThreadMain() {
             }
             HandlePacket({receive_buffer_.data(), static_cast<size_t>(r.value)},
                          Endpoint::FromSockaddr(reinterpret_cast<sockaddr*>(&from), from_len), now);
+        }
+        if (config_.virtual_recv) {
+            for (int i = 0; i < 256; ++i) {
+                size_t nbytes = 0;
+                Endpoint from{};
+                if (!config_.virtual_recv(receive_buffer_, &nbytes, &from) || nbytes == 0) {
+                    break;
+                }
+                HandlePacket({receive_buffer_.data(), nbytes}, from, now);
+            }
         }
         RunTimers(now);
     }
@@ -269,6 +285,9 @@ Error Transport::SendPacket(std::span<const u8> packet, const Endpoint& to) {
             loss_for_testing_) {
             return Error::Ok;
         }
+    }
+    if (config_.virtual_send && config_.virtual_send(packet, to)) {
+        return Error::Ok;
     }
     const auto r =
         Host::SendTo(socket_, packet.data(), packet.size(), 0, to.Sockaddr(), to.Length());

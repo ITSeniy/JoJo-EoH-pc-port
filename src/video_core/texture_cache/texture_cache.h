@@ -426,6 +426,8 @@ private:
     const bool readback_linear_images;
     std::mutex download_images_mutex;
     absl::flat_hash_map<VAddr, MetaDataInfo> surface_metas;
+    absl::flat_hash_set<ImageId> custom_prompt_images;
+    u64 last_prompt_epoch = 0;
 };
 DECLARE_ENUM_FLAG_OPERATORS(TextureCache::DownloadMemoryFlags)
 

@@ -332,15 +332,20 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
     };
     WarmUp();
 
-    // Aggressive Vulkan pipeline caching on disk for zero shader stutter
-    std::filesystem::path cache_file = Common::FS::GetUserPath(Common::FS::PathType::ShaderDir) / "vk_driver_pipeline_cache.bin";
     std::vector<u8> disk_cache_data;
-    if (std::filesystem::exists(cache_file)) {
-        Common::FS::IOFile f(cache_file, Common::FS::FileAccessMode::Read);
-        if (f.IsOpen()) {
-            disk_cache_data.resize(f.GetSize());
-            f.ReadRaw<u8>(disk_cache_data.data(), disk_cache_data.size());
-            LOG_INFO(Render_Vulkan, "Preloaded {} bytes of Vulkan driver pipeline cache from disk", disk_cache_data.size());
+    if (EmulatorSettings.IsPipelineCacheEnabled()) {
+        std::filesystem::path cache_file =
+            Common::FS::GetUserPath(Common::FS::PathType::ShaderDir) /
+            "vk_driver_pipeline_cache.bin";
+        if (std::filesystem::exists(cache_file)) {
+            Common::FS::IOFile f(cache_file, Common::FS::FileAccessMode::Read);
+            if (f.IsOpen()) {
+                disk_cache_data.resize(f.GetSize());
+                f.ReadRaw<u8>(disk_cache_data.data(), disk_cache_data.size());
+                LOG_INFO(Render_Vulkan,
+                         "Preloaded {} bytes of Vulkan driver pipeline cache from disk",
+                         disk_cache_data.size());
+            }
         }
     }
 
@@ -357,16 +362,25 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
 }
 
 PipelineCache::~PipelineCache() {
-    if (pipeline_cache) {
-        auto [res, data] = instance.GetDevice().getPipelineCacheData(*pipeline_cache);
-        if (res == vk::Result::eSuccess && !data.empty()) {
-            std::filesystem::path cache_file = Common::FS::GetUserPath(Common::FS::PathType::ShaderDir) / "vk_driver_pipeline_cache.bin";
-            std::filesystem::create_directories(cache_file.parent_path());
-            Common::FS::IOFile f(cache_file, Common::FS::FileAccessMode::Write);
-            if (f.IsOpen()) {
-                f.WriteRaw<u8>(data.data(), data.size());
-                LOG_INFO(Render_Vulkan, "Saved {} bytes of Vulkan driver pipeline cache to disk", data.size());
-            }
+    SaveDriverPipelineCache();
+}
+
+void PipelineCache::SaveDriverPipelineCache() {
+    if (!pipeline_cache || !EmulatorSettings.IsPipelineCacheEnabled()) {
+        return;
+    }
+    auto [res, data] = instance.GetDevice().getPipelineCacheData(*pipeline_cache);
+    if (res == vk::Result::eSuccess && !data.empty()) {
+        std::filesystem::path cache_file =
+            Common::FS::GetUserPath(Common::FS::PathType::ShaderDir) /
+            "vk_driver_pipeline_cache.bin";
+        std::error_code ec;
+        std::filesystem::create_directories(cache_file.parent_path(), ec);
+        Common::FS::IOFile f(cache_file, Common::FS::FileAccessMode::Write);
+        if (f.IsOpen()) {
+            f.WriteRaw<u8>(data.data(), data.size());
+            LOG_DEBUG(Render_Vulkan, "Saved {} bytes of Vulkan driver pipeline cache to disk",
+                      data.size());
         }
     }
 }
@@ -388,6 +402,9 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
 
         RegisterPipelineData(graphics_key, pipeline_hash, sdata);
         ++num_new_pipelines;
+        if ((num_new_pipelines % 32) == 0) {
+            SaveDriverPipelineCache();
+        }
 
         if (EmulatorSettings.IsShaderCollect()) {
             for (auto stage = 0; stage < MaxShaderStages; ++stage) {
@@ -416,6 +433,9 @@ const ComputePipeline* PipelineCache::GetComputePipeline() {
                                                        modules[0], sdata, false);
         RegisterPipelineData(compute_key, sdata);
         ++num_new_pipelines;
+        if ((num_new_pipelines % 32) == 0) {
+            SaveDriverPipelineCache();
+        }
 
         if (EmulatorSettings.IsShaderCollect()) {
             auto& m = modules[0];

@@ -889,7 +889,8 @@ void HandleHandshakePacket(u32 from_addr, u16 from_port,
             }
             auto& transport =
                 NpHandler::GetInstance().GetSignalingState().peer_transports[transport_id];
-            transport.addr = pkt.mapped_addr != 0 ? pkt.mapped_addr : from_addr;
+            const bool is_virtual = (from_addr & 0x0000FFFFu) == (10u | (244u << 8));
+            transport.addr = (!is_virtual && pkt.mapped_addr != 0) ? pkt.mapped_addr : from_addr;
             transport.port = from_port;
             transport.peer_activated = true;
             if (transport.state != NpSignaling::ConnState::Established) {
@@ -904,7 +905,8 @@ void HandleHandshakePacket(u32 from_addr, u16 from_port,
             auto& transport =
                 NpHandler::GetInstance().GetSignalingState().peer_transports[transport_id];
             transport.peer_activated = true;
-            transport.addr = pkt.mapped_addr != 0 ? pkt.mapped_addr : from_addr;
+            const bool is_virtual = (from_addr & 0x0000FFFFu) == (10u | (244u << 8));
+            transport.addr = (!is_virtual && pkt.mapped_addr != 0) ? pkt.mapped_addr : from_addr;
             transport.port = from_port;
             if (transport.state == NpSignaling::ConnState::SendingOffer ||
                 transport.state == NpSignaling::ConnState::WaitAccept ||
@@ -998,9 +1000,11 @@ void HandleControlPacket(u32 from_addr, u16 from_port, const NpSignaling::Signal
                                                ORBIS_NP_ONLINEID_MAX_LENGTH));
             }
             if (transport_id == 0) {
+                const bool is_virtual_from = (from_addr & 0x0000FFFFu) == (10u | (244u << 8));
                 transport_id = EnsureTransportLocked(
                     local_online_id, peer_online_id, peer_npid,
-                    pkt.mapped_addr != 0 ? pkt.mapped_addr : from_addr, from_port);
+                    (!is_virtual_from && pkt.mapped_addr != 0) ? pkt.mapped_addr : from_addr,
+                    from_port);
                 if (transport_id < 0) {
                     return;
                 }
@@ -1008,7 +1012,8 @@ void HandleControlPacket(u32 from_addr, u16 from_port, const NpSignaling::Signal
             auto& transport =
                 NpHandler::GetInstance().GetSignalingState().peer_transports[transport_id];
             transport.peer_activated = true;
-            transport.addr = pkt.mapped_addr != 0 ? pkt.mapped_addr : from_addr;
+            const bool is_virtual = (from_addr & 0x0000FFFFu) == (10u | (244u << 8));
+            transport.addr = (!is_virtual && pkt.mapped_addr != 0) ? pkt.mapped_addr : from_addr;
             transport.port = from_port;
             if (transport.state == NpSignaling::ConnState::Inactive) {
                 SetTransportStateLocked(transport, NpSignaling::ConnState::WaitOffer);
@@ -1061,7 +1066,7 @@ void HandleControlPacket(u32 from_addr, u16 from_port, const NpSignaling::Signal
             auto& transport =
                 NpHandler::GetInstance().GetSignalingState().peer_transports[transport_id];
             transport.peer_activated = true;
-            if (pkt.mapped_addr != 0) {
+            if ((from_addr & 0x0000FFFFu) != (10u | (244u << 8)) && pkt.mapped_addr != 0) {
                 transport.addr = pkt.mapped_addr;
             }
             const s32 conn_id = FindConnectionByOnlineIdLocked(from_id);

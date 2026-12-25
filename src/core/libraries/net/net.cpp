@@ -1995,19 +1995,22 @@ static s32 sceNetRecvfromImpl(OrbisNetId s, void* buf, u64 len, s32 flags, Orbis
         }
         return Return(r);
     }
-    if (Libraries::Network::SteamworksHLE::Instance().IsActive()) {
+    if (info.type == SOCK_DGRAM && Libraries::Network::SteamworksHLE::Instance().IsActive()) {
         uint32_t steam_ip = 0;
         uint16_t steam_port = 0;
-        int recvd = Libraries::Network::SteamworksHLE::Instance().RecvFrom(buf, len, &steam_ip, &steam_port);
+        int recvd = Libraries::Network::SteamworksHLE::Instance().RecvFrom(
+            buf, static_cast<size_t>(len), &steam_ip, &steam_port, 1);
         if (recvd > 0) {
             if (addr != nullptr && paddrlen != nullptr) {
-                sockaddr_in sin{};
-                sin.sin_family = AF_INET;
-                sin.sin_addr.s_addr = steam_ip;
+                OrbisNetSockaddrIn sin{};
+                sin.sin_len = sizeof(OrbisNetSockaddrIn);
+                sin.sin_family = ORBIS_NET_AF_INET;
+                sin.sin_addr = steam_ip;
                 sin.sin_port = Libraries::Net::sceNetHtons(steam_port);
-                size_t to_copy = std::min<size_t>(static_cast<size_t>(*paddrlen), sizeof(sockaddr_in));
+                const size_t to_copy =
+                    std::min<size_t>(static_cast<size_t>(*paddrlen), sizeof(OrbisNetSockaddrIn));
                 std::memcpy(addr, &sin, to_copy);
-                *paddrlen = sizeof(sockaddr_in);
+                *paddrlen = sizeof(OrbisNetSockaddrIn);
             }
             return recvd;
         }
@@ -2309,17 +2312,29 @@ static s32 sceNetSendtoImpl(OrbisNetId s, const void* buf, u64 len, s32 flags,
                                                  addr ? &to : nullptr, to_vport,
                                                  {msg.crypto, msg.signature}));
     }
-    if (addr != nullptr && addrlen >= sizeof(sockaddr_in) && Libraries::Network::SteamworksHLE::Instance().IsActive()) {
-        const auto* sin = reinterpret_cast<const sockaddr_in*>(addr);
-        if (sin->sin_family == AF_INET) {
-            uint32_t dest_ip = sin->sin_addr.s_addr;
-            uint16_t dest_port = ntohs(sin->sin_port);
-            if (Libraries::Network::SteamworksHLE::Instance().IsVirtualPeerIp(dest_ip) ||
-                Libraries::Network::SteamworksHLE::Instance().HasActivePeer()) {
-                int sent = Libraries::Network::SteamworksHLE::Instance().SendTo(buf, len, dest_ip, dest_port);
-                if (sent >= 0) {
-                    return sent;
+    if (info.type == SOCK_DGRAM && addr != nullptr && addrlen >= sizeof(OrbisNetSockaddrIn) &&
+        Libraries::Network::SteamworksHLE::Instance().IsActive()) {
+        OrbisNetSockaddrIn sin{};
+        std::memcpy(&sin, addr, sizeof(OrbisNetSockaddrIn));
+        if (sin.sin_family == ORBIS_NET_AF_INET &&
+            Libraries::Network::SteamworksHLE::Instance().IsVirtualPeerIp(sin.sin_addr)) {
+            u16 local_port = 3658;
+            sockaddr_storage local_sa{};
+            socklen_t local_len = sizeof(local_sa);
+            if (Core::Net::SocketGetName(s, reinterpret_cast<sockaddr*>(&local_sa), &local_len)
+                        .error == Error::Ok &&
+                local_sa.ss_family == AF_INET) {
+                const u16 bp =
+                    ntohs(reinterpret_cast<const sockaddr_in*>(&local_sa)->sin_port);
+                if (bp != 0) {
+                    local_port = bp;
                 }
+            }
+            const int sent = Libraries::Network::SteamworksHLE::Instance().SendTo(
+                buf, static_cast<size_t>(len), sin.sin_addr, sceNetNtohs(sin.sin_port), 1,
+                local_port);
+            if (sent >= 0) {
+                return sent;
             }
         }
     }

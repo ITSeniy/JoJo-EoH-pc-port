@@ -70,6 +70,8 @@ struct TransportConfig {
     // TODO: NAT changes the addresses in the pseudo-header, so peer checksums may not
     // match. Off until tested.
     bool verify_stream_checksum = false;
+    std::function<bool(std::span<const u8> packet, const Endpoint& to)> virtual_send;
+    std::function<bool(std::span<u8> out, size_t* nbytes, Endpoint* from)> virtual_recv;
 };
 
 class ReadinessFlag {

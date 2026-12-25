@@ -13,6 +13,7 @@
 #include "core/libraries/ajm/ajm_mp3.h"
 #include "core/libraries/error_codes.h"
 
+#include <algorithm>
 #include <span>
 #include <utility>
 
@@ -40,7 +41,7 @@ s32 AjmContext::BatchCancel(const u32 batch_id) {
         batch = *p_batch;
     }
 
-    if (batch->processed) {
+    if (batch->processed.load(std::memory_order_acquire)) {
         return ORBIS_OK;
     }
 
@@ -62,14 +63,20 @@ s32 AjmContext::ModuleRegister(AjmCodecType type) {
 
 void AjmContext::WorkerThread(std::stop_token stop) {
     Common::SetCurrentThreadName("shadPS4:AjmWorker");
+    Common::SetCurrentThreadPriority(Common::ThreadPriority::Critical);
     while (!stop.stop_requested()) {
         auto batch = batch_queue.PopWait(stop);
-        if (batch != nullptr && !batch->canceled) {
-            bool expected = false;
-            batch->processed.compare_exchange_strong(expected, true);
-            ProcessBatch(batch->id, batch->jobs);
-            batch->finished.release();
+        if (batch == nullptr) {
+            continue;
         }
+        bool expected = false;
+        if (!batch->processed.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+            continue;
+        }
+        if (!batch->canceled.load(std::memory_order_acquire)) {
+            ProcessBatch(batch->id, batch->jobs);
+        }
+        batch->finished.release();
     }
 }
 
@@ -107,14 +114,23 @@ s32 AjmContext::BatchWait(const u32 batch_id, const u32 timeout, AjmBatchError* 
     }
 
     bool expected = false;
-    if (!batch->waiting.compare_exchange_strong(expected, true)) {
+    if (!batch->waiting.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
         return ORBIS_AJM_ERROR_BUSY;
+    }
+
+    bool expected_proc = false;
+    if (batch->processed.compare_exchange_strong(expected_proc, true, std::memory_order_acq_rel)) {
+        if (!batch->canceled.load(std::memory_order_acquire)) {
+            ProcessBatch(batch->id, batch->jobs);
+        }
+        batch->finished.release();
     }
 
     if (timeout == ORBIS_AJM_WAIT_INFINITE) {
         batch->finished.acquire();
-    } else if (!batch->finished.try_acquire_for(std::chrono::milliseconds(timeout))) {
-        batch->waiting = false;
+    } else if (!batch->finished.try_acquire_for(
+                   std::chrono::milliseconds(std::max<u32>(timeout, 2)))) {
+        batch->waiting.store(false, std::memory_order_release);
         return ORBIS_AJM_ERROR_IN_PROGRESS;
     }
 
@@ -123,7 +139,7 @@ s32 AjmContext::BatchWait(const u32 batch_id, const u32 timeout, AjmBatchError* 
         batches.Destroy(batch_id);
     }
 
-    if (batch->canceled) {
+    if (batch->canceled.load(std::memory_order_acquire)) {
         return ORBIS_AJM_ERROR_CANCELLED;
     }
 
@@ -152,7 +168,7 @@ int AjmContext::BatchStartBuffer(u8* p_batch, u32 batch_size, const int priority
     if (!batch_info->jobs.empty()) {
         batch_queue.EmplaceWait(batch_info);
     } else {
-        // Empty batches are not submitted to the processor and are marked as finished
+        batch_info->processed.store(true, std::memory_order_release);
         batch_info->finished.release();
     }
 
@@ -179,7 +195,7 @@ s32 AjmContext::InstanceCreate(AjmCodecType codec_type, AjmInstanceFlags flags, 
     }
     *out_instance = opt_index.value() | (static_cast<u32>(codec_type) << 14);
 
-    LOG_INFO(Lib_Ajm, "instance = {}", *out_instance);
+    LOG_DEBUG(Lib_Ajm, "instance = {}", *out_instance);
     return ORBIS_OK;
 }
 

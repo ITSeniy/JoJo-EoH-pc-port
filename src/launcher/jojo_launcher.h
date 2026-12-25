@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <string>
 
 namespace JoJoLauncher {
@@ -12,14 +13,15 @@ struct LaunchResult {
     bool exit_requested = false;
 };
 
-// Runs the standalone JoJo's Bizarre Adventure: Eyes of Heaven Launcher GUI.
-// Returns LaunchResult indicating whether the emulator core should boot into the game.
 LaunchResult Run(int argc, char* argv[]);
+void ApplySavedSettings(const std::string& title_id = "");
 
-// Returns active in-game prompt style ("PlayStation", "Xbox", "Keyboard")
+void SetConfiguredPromptMode(const std::string& mode);
+std::string GetConfiguredPromptMode();
+void NotifyActiveInputDevice(const std::string& device_style);
+
 std::string GetActivePromptStyle();
-
-// Returns true if the user configured Keyboard & Mouse as active input device
-bool IsPreferKeyboardMouse();
+uint64_t GetPromptStyleEpoch();
+bool ShouldAutoCaptureMouseCamera();
 
 } // namespace JoJoLauncher

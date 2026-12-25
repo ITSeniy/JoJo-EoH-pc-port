@@ -18,6 +18,7 @@
 #include "core/libraries/net/net_log.h"
 #include "core/libraries/net/net_p2p.h"
 #include "core/libraries/net/net_translate.h"
+#include "core/libraries/network/steamworks_hle.h"
 #include "core/net/guest_net.h"
 #include "core/net/p2p_codec.h"
 
@@ -89,6 +90,38 @@ u16 StartLocked(P2PState& state, u16 udp_port, bool allow_fallback) {
     P2P::TransportConfig config;
     config.signaling_channels = ChannelCount;
     config.classify_signaling = ClassifySignaling;
+    config.virtual_send = [](std::span<const u8> packet, const P2P::Endpoint& to) -> bool {
+        auto& steam = Libraries::Network::SteamworksHLE::Instance();
+        if (!steam.IsActive() || to.Family() != AF_INET) {
+            return false;
+        }
+        const auto* sin = reinterpret_cast<const sockaddr_in*>(to.Sockaddr());
+        const u32 dest_ip = sin->sin_addr.s_addr;
+        if (!steam.IsVirtualPeerIp(dest_ip)) {
+            return false;
+        }
+        steam.SendTo(packet.data(), packet.size(), dest_ip, sceNetNtohs(sin->sin_port), 0, 3658);
+        return true;
+    };
+    config.virtual_recv = [](std::span<u8> out, size_t* nbytes, P2P::Endpoint* from) -> bool {
+        auto& steam = Libraries::Network::SteamworksHLE::Instance();
+        if (!steam.IsActive()) {
+            return false;
+        }
+        u32 src_ip = 0;
+        u16 src_port = 0;
+        const int recvd = steam.RecvFrom(out.data(), out.size(), &src_ip, &src_port, 0);
+        if (recvd <= 0 || src_ip == 0) {
+            return false;
+        }
+        sockaddr_in sin{};
+        sin.sin_family = AF_INET;
+        sin.sin_addr.s_addr = src_ip;
+        sin.sin_port = sceNetHtons(src_port != 0 ? src_port : 3658);
+        *from = P2P::Endpoint::FromSockaddr(reinterpret_cast<const sockaddr*>(&sin), sizeof(sin));
+        *nbytes = static_cast<size_t>(recvd);
+        return true;
+    };
     const auto try_port = [&](u16 port, Error* error) {
         auto codec = std::make_unique<P2P::FramingCodec>(state.keyring, LogBroadcast);
         return P2P::Transport::Create(AF_INET, P2P::Endpoint::IPv4("0.0.0.0", port),

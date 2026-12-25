@@ -11,6 +11,7 @@
 #include "core/libraries/videoout/video_out.h"
 #include "core/libraries/videoout/videoout_error.h"
 #include "core/platform.h"
+#include "launcher/jojo_patches.h"
 #include "video_core/renderer_vulkan/vk_presenter.h"
 
 extern std::unique_ptr<Vulkan::Presenter> presenter;
@@ -147,8 +148,7 @@ s32 PS4_SYSV_ABI sceVideoOutSetFlipRate(s32 handle, s32 rate) {
     if (!port || !port->is_open) {
         return ORBIS_VIDEO_OUT_ERROR_INVALID_HANDLE;
     }
-    // HLE 60 FPS lock: always force flip rate 0 (60 Hz / 60 FPS)
-    port->flip_rate = 0;
+    port->flip_rate = JoJoPatches::Is60FpsActive() ? 0 : rate;
     return ORBIS_OK;
 }
 

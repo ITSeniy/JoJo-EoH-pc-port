@@ -53,6 +53,7 @@ void AjmInstance::Reset() {
 }
 
 void AjmInstance::ExecuteJob(AjmJob& job) {
+    std::scoped_lock lock{m_mutex};
     const auto control_flags = job.flags.control_flags;
     job.output.p_result->result = 0;
     if (True(control_flags & AjmJobControlFlags::Reset)) {

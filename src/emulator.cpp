@@ -41,6 +41,7 @@
 #include "core/libraries/libs.h"
 #include "core/libraries/net/net_discovery.h"
 #include "core/libraries/network/steamworks_hle.h"
+#include "launcher/jojo_patches.h"
 #include "core/libraries/np/np_handler/np_handler.h"
 #include "core/libraries/np/np_trophy.h"
 #include "core/libraries/save_data/save_backup.h"
@@ -660,12 +661,14 @@ void Emulator::Run(std::filesystem::path file, std::vector<std::string> args,
     }
 
     // Auto-mount extracted DLC folders from game directory
-    const std::filesystem::path dlcTargetDir = std::filesystem::current_path() / "game_data" / "CUSA04909";
+    const std::filesystem::path dlcTargetDir =
+        id.empty() ? std::filesystem::path{} : (std::filesystem::current_path() / "game_data" / id);
     std::vector<std::filesystem::path> dlcScanDirs;
     if (std::filesystem::exists(game_folder)) {
         dlcScanDirs.push_back(game_folder);
     }
-    if (std::filesystem::exists(dlcTargetDir) && dlcTargetDir != game_folder) {
+    if (!dlcTargetDir.empty() && std::filesystem::exists(dlcTargetDir) &&
+        dlcTargetDir != game_folder) {
         dlcScanDirs.push_back(dlcTargetDir);
     }
     int autoDlcIdx = 0;
@@ -674,12 +677,13 @@ void Emulator::Run(std::filesystem::path file, std::vector<std::string> args,
         std::error_code ec;
         for (const auto& entry : std::filesystem::directory_iterator(scanDir, ec)) {
             if (!entry.is_directory()) continue;
+            const auto fname = entry.path().filename().string();
+            if (fname == "sce_sys" || fname == "sce_module") continue;
             auto sfoPath = entry.path() / "sce_sys" / "param.sfo";
             if (std::filesystem::exists(sfoPath)) {
-                std::string folderName = entry.path().filename().string();
-                if (mountedDlcNames.insert(folderName).second) {
+                if (mountedDlcNames.insert(fname).second) {
                     std::string guestMountIdx = fmt::format("/addcont{}", autoDlcIdx++);
-                    std::string guestMountName = fmt::format("/addcont/{}", folderName);
+                    std::string guestMountName = fmt::format("/addcont/{}", fname);
                     mnt->Mount(entry.path(), guestMountIdx, true);
                     mnt->Mount(entry.path(), guestMountName, true);
                     LOG_INFO(Loader, "Auto-mounted DLC '{}' to {} and {}",
@@ -712,21 +716,12 @@ void Emulator::Run(std::filesystem::path file, std::vector<std::string> args,
 
     auto* main_module = linker->GetModule(0);
     if (main_module) {
-        VAddr base = main_module->GetBaseAddress();
-        if (base != 0) {
-            uint8_t* patch_site = reinterpret_cast<uint8_t*>(base + 0xb5b720);
-            if (patch_site[0] == 0x8b && patch_site[1] == 0x47 && patch_site[2] == 0x1c && patch_site[3] == 0xc3) {
-#ifdef _WIN32
-                DWORD old_prot = 0;
-                if (VirtualProtect(patch_site, 16, PAGE_EXECUTE_READWRITE, &old_prot)) {
-                    const uint8_t patch[] = {0x48, 0x85, 0xff, 0x74, 0x04, 0x8b, 0x47, 0x1c, 0xc3, 0x31, 0xc0, 0xc3, 0x90, 0x90, 0x90, 0x90};
-                    std::memcpy(patch_site, patch, sizeof(patch));
-                    VirtualProtect(patch_site, 16, old_prot, &old_prot);
-                    LOG_INFO(Loader, "Applied defensive hardening patch to Sony NP Toolkit JSON parser at {:#x}", base + 0xb5b720);
-                }
-#endif
-            }
-        }
+        const VAddr base = main_module->GetBaseAddress();
+        const auto mod_info = main_module->GetModuleInfo();
+        size_t scan_size = (mod_info.num_segments > 0 && mod_info.segments[0].size > 0)
+                               ? static_cast<size_t>(mod_info.segments[0].size)
+                               : 0x1E20000;
+        JoJoPatches::ApplyModulePatches(base, scan_size);
     }
 
 #ifdef ENABLE_DISCORD_RPC
@@ -749,8 +744,17 @@ void Emulator::Run(std::filesystem::path file, std::vector<std::string> args,
         start_time = std::chrono::steady_clock::now();
 
         play_time_thread = std::jthread([this, id](std::stop_token stop) {
-            while (Common::StoppableTimedWait(stop, std::chrono::seconds(60))) {
-                UpdatePlayTime(id);
+            u32 ticks = 0;
+            while (Common::StoppableTimedWait(stop, std::chrono::seconds(10))) {
+                ++ticks;
+                if (ticks % 6 == 0) {
+                    UpdatePlayTime(id);
+                }
+#ifdef ENABLE_DISCORD_RPC
+                if (EmulatorSettings.IsDiscordRPCEnabled()) {
+                    Common::Singleton<DiscordRPCHandler::RPC>::Instance()->refreshPlayingPresence();
+                }
+#endif
             }
         });
     }
@@ -762,6 +766,7 @@ void Emulator::Run(std::filesystem::path file, std::vector<std::string> args,
         window->WaitEvent();
     }
 
+    Libraries::Network::SteamworksHLE::Instance().Shutdown();
     std::quick_exit(0);
 }
 

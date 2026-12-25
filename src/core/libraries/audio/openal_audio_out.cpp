@@ -48,11 +48,10 @@ constexpr float INV_VOLUME_0DB = 1.0f / VOLUME_0DB;
 constexpr float VOLUME_EPSILON = 0.001f;
 // Timing constants
 constexpr u64 VOLUME_CHECK_INTERVAL_US = 50000; // Check every 50ms
-constexpr u64 MIN_SLEEP_THRESHOLD_US = 10;
-constexpr u64 TIMING_RESYNC_THRESHOLD_US = 100000; // Resync if >100ms behind
 
 // OpenAL constants
-constexpr ALsizei NUM_BUFFERS = 6;
+constexpr ALsizei NUM_BUFFERS = 12;
+constexpr ALsizei MIN_START_BUFFERS = 4;
 constexpr ALsizei BUFFER_QUEUE_THRESHOLD = 2; // Queue more buffers when below this
 
 // Channel positions
@@ -154,17 +153,10 @@ public:
         alGetSourcei(source, AL_SOURCE_STATE, &state);
         alGetSourcei(source, AL_BUFFERS_QUEUED, &queued);
 
-        if (state != AL_PLAYING && queued > 0) {
+        if (state != AL_PLAYING && queued >= MIN_START_BUFFERS) {
             LOG_DEBUG(Lib_AudioOut, "Audio underrun detected (queued: {}), restarting source",
                       queued);
             alSourcePlay(source);
-        }
-
-        // Only sleep if we have healthy buffer queue
-        if (queued >= 2) {
-            HandleTiming(current_time);
-        } else {
-            next_output_time = current_time + period_us;
         }
 
         last_output_time.store(current_time, std::memory_order_release);
@@ -402,29 +394,6 @@ private:
             } else {
                 LOG_ERROR(Lib_AudioOut, "Failed to set audio gain: {}", GetALErrorString(error));
             }
-        }
-    }
-
-    void HandleTiming(u64 current_time) {
-        if (next_output_time == 0) [[unlikely]] {
-            next_output_time = current_time + period_us;
-            return;
-        }
-
-        const s64 time_diff = static_cast<s64>(current_time - next_output_time);
-
-        if (time_diff > static_cast<s64>(TIMING_RESYNC_THRESHOLD_US)) [[unlikely]] {
-            next_output_time = current_time + period_us;
-        } else if (time_diff < 0) {
-            const u64 time_to_wait = static_cast<u64>(-time_diff);
-            next_output_time += period_us;
-
-            if (time_to_wait > MIN_SLEEP_THRESHOLD_US) {
-                const u64 sleep_duration = time_to_wait - MIN_SLEEP_THRESHOLD_US;
-                std::this_thread::sleep_for(std::chrono::microseconds(sleep_duration));
-            }
-        } else {
-            next_output_time += period_us;
         }
     }
 
@@ -1041,7 +1010,6 @@ private:
 
     alignas(64) u64 period_us{0};
     alignas(64) std::atomic<u64> last_output_time{0};
-    u64 next_output_time{0};
     u64 last_volume_check_time{0};
     u32 output_count{0};
 

@@ -31,8 +31,6 @@ constexpr float INV_VOLUME_0DB = 1.0f / VOLUME_0DB;
 constexpr float VOLUME_EPSILON = 0.001f;
 // Timing constants
 constexpr u64 VOLUME_CHECK_INTERVAL_US = 50000; // Check every 50ms
-constexpr u64 MIN_SLEEP_THRESHOLD_US = 10;
-constexpr u64 TIMING_RESYNC_THRESHOLD_US = 100000; // Resync if >100ms behind
 
 // Queue management
 constexpr u32 QUEUE_MULTIPLIER = 4;
@@ -83,15 +81,30 @@ public:
 
         UpdateVolumeIfChanged();
         const u64 current_time = Kernel::sceKernelGetProcessTime();
-        convert(ptr, internal_buffer, buffer_frames, nullptr);
-        HandleTiming(current_time);
 
-        if ((output_count++ & 0xF) == 0) { // Check every 16 outputs
-            ManageAudioQueue();
+        const auto queued = SDL_GetAudioStreamQueued(stream);
+        if (stream_playing && queued == 0) {
+            SDL_PauseAudioStreamDevice(stream);
+            stream_playing = false;
         }
+        if (queued >= static_cast<int>(queue_threshold)) [[unlikely]] {
+            LOG_DEBUG(Lib_AudioOut, "Skipping surplus audio frame ({} >= {})", queued,
+                      queue_threshold);
+            last_output_time.store(current_time, std::memory_order_release);
+            return;
+        }
+
+        convert(ptr, internal_buffer, buffer_frames, nullptr);
 
         if (!SDL_PutAudioStreamData(stream, internal_buffer, internal_buffer_size)) [[unlikely]] {
             LOG_ERROR(Lib_AudioOut, "Failed to output to SDL audio stream: {}", SDL_GetError());
+        } else if (!stream_playing &&
+                   SDL_GetAudioStreamQueued(stream) >= static_cast<int>(prebuffer_bytes)) {
+            if (SDL_ResumeAudioStreamDevice(stream)) {
+                stream_playing = true;
+            } else {
+                LOG_ERROR(Lib_AudioOut, "Failed to resume audio stream: {}", SDL_GetError());
+            }
         }
 
         last_output_time.store(current_time, std::memory_order_release);
@@ -216,45 +229,6 @@ private:
         }
     }
 
-    void HandleTiming(u64 current_time) {
-        if (next_output_time == 0) [[unlikely]] {
-            // First output - set initial timing
-            next_output_time = current_time + period_us;
-            return;
-        }
-
-        const s64 time_diff = static_cast<s64>(current_time - next_output_time);
-
-        if (time_diff > static_cast<s64>(TIMING_RESYNC_THRESHOLD_US)) [[unlikely]] {
-            // We're far behind - resync
-            next_output_time = current_time + period_us;
-        } else if (time_diff < 0) {
-            // We're ahead of schedule - wait
-            const u64 time_to_wait = static_cast<u64>(-time_diff);
-            next_output_time += period_us;
-
-            if (time_to_wait > MIN_SLEEP_THRESHOLD_US) {
-                // Sleep for most of the wait period
-                const u64 sleep_duration = time_to_wait - MIN_SLEEP_THRESHOLD_US;
-                std::this_thread::sleep_for(std::chrono::microseconds(sleep_duration));
-            }
-        } else {
-            // Slightly behind or on time - just advance
-            next_output_time += period_us;
-        }
-    }
-
-    void ManageAudioQueue() {
-        const auto queued = SDL_GetAudioStreamQueued(stream);
-
-        if (queued >= queue_threshold) [[unlikely]] {
-            LOG_DEBUG(Lib_AudioOut, "Clearing backed up audio queue ({} >= {})", queued,
-                      queue_threshold);
-            SDL_ClearAudioStream(stream);
-            CalculateQueueThreshold();
-        }
-    }
-
     bool OpenDevice(OrbisAudioOutPort type) {
         // Determine device
         const std::string device_name = GetDeviceName(type);
@@ -312,13 +286,8 @@ private:
             LOG_WARNING(Lib_AudioOut, "Failed to set initial audio gain: {}", SDL_GetError());
         }
 
-        // Start playback
-        if (!SDL_ResumeAudioStreamDevice(stream)) {
-            LOG_ERROR(Lib_AudioOut, "Failed to resume audio stream: {}", SDL_GetError());
-            SDL_DestroyAudioStream(stream);
-            stream = nullptr;
-            return false;
-        }
+        SDL_PauseAudioStreamDevice(stream);
+        stream_playing = false;
 
         LOG_INFO(Lib_AudioOut, "Opened audio device: {} ({} Hz, {} ch, gain: {:.3f})", device_name,
                  sample_rate, num_channels, initial_gain);
@@ -493,8 +462,15 @@ private:
             LOG_WARNING(Lib_AudioOut, "Failed to get SDL buffer size: {}", SDL_GetError());
         }
 
-        const u32 sdl_buffer_size = sdl_buffer_frames * sizeof(float) * num_channels;
-        queue_threshold = std::max(guest_buffer_size, sdl_buffer_size) * QUEUE_MULTIPLIER;
+        const u32 stream_channels = ps4_downmix ? 2u : num_channels;
+        const u32 stream_frame_bytes = sizeof(float) * stream_channels;
+        const u32 sdl_buffer_size =
+            static_cast<u32>(std::max(sdl_buffer_frames, 0)) * stream_frame_bytes;
+        const u32 min_headroom_bytes = ((sample_rate * 12u) / 100u) * stream_frame_bytes;
+        prebuffer_bytes = std::max(internal_buffer_size * 4u, 1024u * stream_frame_bytes);
+        queue_threshold =
+            std::max({internal_buffer_size * QUEUE_MULTIPLIER, sdl_buffer_size * QUEUE_MULTIPLIER,
+                      min_headroom_bytes, prebuffer_bytes * 3u});
 
         LOG_DEBUG(Lib_AudioOut, "Audio queue threshold: {} bytes (SDL buffer: {} frames)",
                   queue_threshold, sdl_buffer_frames);
@@ -636,9 +612,7 @@ private:
 
     alignas(64) u64 period_us{0};
     alignas(64) std::atomic<u64> last_output_time{0};
-    u64 next_output_time{0};
     u64 last_volume_check_time{0};
-    u32 output_count{0};
 
     // Buffers
     u32 internal_buffer_size{0};
@@ -653,7 +627,9 @@ private:
 
     // SDL audio stream
     SDL_AudioStream* stream{nullptr};
+    u32 prebuffer_bytes{0};
     u32 queue_threshold{0};
+    bool stream_playing{false};
 };
 
 std::unique_ptr<PortBackend> SDLAudioOut::Open(PortOut& port) {

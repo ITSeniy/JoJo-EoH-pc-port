@@ -203,17 +203,20 @@ DecoderResult AjmAt9Decoder::ProcessData(std::span<u8>& in_buf, SparseOutputBuff
     default:
         UNREACHABLE();
     }
-    if (ret != At9Status::ERR_SUCCESS) {
-        LOG_ERROR(Lib_Ajm, "Atrac9Decode failed ret = {:#x}", ret);
+    if (ret != At9Status::ERR_SUCCESS || bytes_used <= 0 ||
+        static_cast<size_t>(bytes_used) > in_buf.size()) {
+        LOG_ERROR(Lib_Ajm, "Atrac9Decode failed ret = {:#x}, bytes_used = {}", ret, bytes_used);
         result.result = ORBIS_AJM_RESULT_CODEC_ERROR | ORBIS_AJM_RESULT_FATAL;
         result.internal_result = ret;
         return result;
     }
 
     result.frames_decoded += 1;
-    in_buf = in_buf.subspan(bytes_used);
+    in_buf = in_buf.subspan(static_cast<size_t>(bytes_used));
 
-    m_superframe_bytes_remain -= bytes_used;
+    m_superframe_bytes_remain = (m_superframe_bytes_remain > static_cast<u32>(bytes_used))
+                                    ? (m_superframe_bytes_remain - static_cast<u32>(bytes_used))
+                                    : 0;
 
     u32 skip_samples = 0;
     if (gapless.current.skip_samples > 0) {
@@ -248,23 +251,31 @@ DecoderResult AjmAt9Decoder::ProcessData(std::span<u8>& in_buf, SparseOutputBuff
 
     m_num_frames += 1;
     if ((m_num_frames % m_codec_info.framesInSuperframe) == 0) {
-        if (m_superframe_bytes_remain) {
-            in_buf = in_buf.subspan(m_superframe_bytes_remain);
+        if (m_superframe_bytes_remain > 0) {
+            in_buf = in_buf.subspan(std::min<size_t>(m_superframe_bytes_remain, in_buf.size()));
         }
         m_superframe_bytes_remain = m_codec_info.superframeSize;
         m_num_frames = 0;
     } else if (gapless.IsEnd()) {
-        // Drain the remaining superframe
         std::vector<s16> buf(m_codec_info.frameSamples * m_codec_info.channels, 0);
-        while ((m_num_frames % m_codec_info.framesInSuperframe) != 0) {
+        while ((m_num_frames % m_codec_info.framesInSuperframe) != 0 && !in_buf.empty()) {
             ret = Atrac9Decode(m_handle, in_buf.data(), static_cast<int>(in_buf.size()), buf.data(),
                                &bytes_used, True(m_flags & AjmAt9CodecFlags::NonInterleavedOutput));
-            in_buf = in_buf.subspan(bytes_used);
-            m_superframe_bytes_remain -= bytes_used;
+            if (ret != At9Status::ERR_SUCCESS || bytes_used <= 0 ||
+                static_cast<size_t>(bytes_used) > in_buf.size()) {
+                break;
+            }
+            in_buf = in_buf.subspan(static_cast<size_t>(bytes_used));
+            m_superframe_bytes_remain =
+                (m_superframe_bytes_remain > static_cast<u32>(bytes_used))
+                    ? (m_superframe_bytes_remain - static_cast<u32>(bytes_used))
+                    : 0;
             result.frames_decoded += 1;
             m_num_frames += 1;
         }
-        in_buf = in_buf.subspan(m_superframe_bytes_remain);
+        if (m_superframe_bytes_remain > 0) {
+            in_buf = in_buf.subspan(std::min<size_t>(m_superframe_bytes_remain, in_buf.size()));
+        }
         m_superframe_bytes_remain = m_codec_info.superframeSize;
         m_num_frames = 0;
     }

@@ -146,6 +146,22 @@ static int AllocatePort(OrbisAudioOutPort type) {
     return -1;
 }
 
+static void ApplyPortVolumeLocked(PortOut& port) {
+    if (!port.impl) {
+        return;
+    }
+    if (port.type == OrbisAudioOutPort::PadSpk) {
+        std::array<int, 8> scaled{};
+        for (size_t i = 0; i < scaled.size(); ++i) {
+            scaled[i] = static_cast<int>((static_cast<s64>(port.volume[i]) * port.mixLevelPadSpk) /
+                                         ORBIS_AUDIO_OUT_VOLUME_0DB);
+        }
+        port.impl->SetVolume(scaled);
+    } else {
+        port.impl->SetVolume(port.volume);
+    }
+}
+
 void AdjustVol() {
     if (lazy_init.load(std::memory_order_relaxed) == 0 && audio == nullptr) {
         return;
@@ -156,7 +172,7 @@ void AdjustVol() {
         if (auto port = port_table[i]) {
             std::unique_lock lock{port->mutex, std::try_to_lock};
             if (lock.owns_lock()) {
-                port->impl->SetVolume(port->volume);
+                ApplyPortVolumeLocked(*port);
             }
         }
     }
@@ -168,33 +184,52 @@ static void AudioOutputThread(std::shared_ptr<PortOut> port, const std::stop_tok
         Common::SetCurrentThreadName(thread_name.c_str());
     }
 
-    Common::AccurateTimer timer(
-        std::chrono::nanoseconds(1000000000ULL * port->buffer_frames / port->sample_rate));
+    const auto period_ns =
+        std::chrono::nanoseconds(1000000000ULL * port->buffer_frames / port->sample_rate);
+    Common::SetCurrentThreadPriority(Common::ThreadPriority::Critical);
+    Common::SetCurrentThreadRealtime(period_ns);
 
-    while (true) {
-        timer.Start();
-
+    while (!stop.stop_requested()) {
         {
             std::unique_lock lock{port->mutex};
-            if (!port->impl || stop.stop_requested()) {
+            port->output_cv.wait(lock, stop, [&] { return port->output_ready || port->closing; });
+            if (!port->impl || port->closing || stop.stop_requested()) {
                 break;
             }
+        }
 
-            if (port->output_ready) {
-                port->impl->Output(port->output_buffer);
-                port->output_ready = false;
-                port->last_output_time =
-                    Kernel::sceKernelGetProcessTime(); // moved from sceAudioOutOutput TOOD recheck
+        Common::AccurateTimer timer(period_ns);
+        u32 empty_ticks = 0;
+        while (!stop.stop_requested()) {
+            timer.Start();
+
+            bool had_data = false;
+            {
+                std::unique_lock lock{port->mutex};
+                if (!port->impl || port->closing || stop.stop_requested()) {
+                    break;
+                }
+
+                if (port->output_ready) {
+                    port->impl->Output(port->output_buffer);
+                    port->output_ready = false;
+                    port->last_output_time = Kernel::sceKernelGetProcessTime();
+                    had_data = true;
+                }
             }
+
+            if (!had_data) {
+                if (++empty_ticks >= 16) {
+                    break;
+                }
+                timer.End();
+                continue;
+            }
+            empty_ticks = 0;
+
+            port->output_cv.notify_all();
+            timer.End();
         }
-
-        port->output_cv.notify_all();
-
-        if (stop.stop_requested()) {
-            break;
-        }
-
-        timer.End();
     }
 
     {
@@ -343,7 +378,7 @@ s32 PS4_SYSV_ABI sceAudioOutOpen(UserService::OrbisUserServiceUserId user_id,
         port->output_thread.Run([port](std::stop_token stop) { AudioOutputThread(port, stop); });
 
         // Set initial volume
-        port->impl->SetVolume(port->volume);
+        ApplyPortVolumeLocked(*port);
 
     } catch (const std::bad_alloc&) {
         return ORBIS_AUDIO_OUT_ERROR_OUT_OF_MEMORY;
@@ -570,6 +605,7 @@ s32 PS4_SYSV_ABI sceAudioOutOutput(s32 handle, void* ptr) {
     }
 
     s32 samples_sent = 0;
+    bool notify = false;
     {
         std::unique_lock lock{port->mutex};
         port->output_cv.wait(lock, [&] { return !port->output_ready || port->closing; });
@@ -583,7 +619,11 @@ s32 PS4_SYSV_ABI sceAudioOutOutput(s32 handle, void* ptr) {
             std::memcpy(port->output_buffer, ptr, port->BufferSize());
             port->output_ready = true;
             samples_sent = port->buffer_frames * port->format_info.num_channels;
+            notify = true;
         }
+    }
+    if (notify) {
+        port->output_cv.notify_all();
     }
 
     return samples_sent;
@@ -615,9 +655,7 @@ s32 PS4_SYSV_ABI sceAudioOutOutputs(OrbisAudioOutOutputParam* param, u32 num) {
     }
 
     std::vector<std::shared_ptr<PortOut>> ports;
-    std::vector<std::unique_lock<std::mutex>> locks;
     ports.reserve(num);
-    locks.reserve(num);
 
     u32 buffer_frames = 0;
 
@@ -660,7 +698,6 @@ s32 PS4_SYSV_ABI sceAudioOutOutputs(OrbisAudioOutOutputParam* param, u32 num) {
             }
 
             ports.push_back(port);
-            locks.emplace_back(port->mutex);
 
             // Check consistent buffer size
             if (i == 0) {
@@ -672,9 +709,9 @@ s32 PS4_SYSV_ABI sceAudioOutOutputs(OrbisAudioOutOutputParam* param, u32 num) {
         }
     }
 
-    // Wait for all ports to be ready
     for (u32 i = 0; i < num; i++) {
-        ports[i]->output_cv.wait(locks[i],
+        std::unique_lock lock{ports[i]->mutex};
+        ports[i]->output_cv.wait(lock,
                                  [&] { return !ports[i]->output_ready || ports[i]->closing; });
 
         if (ports[i]->closing) {
@@ -683,11 +720,18 @@ s32 PS4_SYSV_ABI sceAudioOutOutputs(OrbisAudioOutOutputParam* param, u32 num) {
         }
     }
 
-    // Copy data to all ports
     for (u32 i = 0; i < num; i++) {
         if (param[i].ptr != nullptr) {
-            std::memcpy(ports[i]->output_buffer, param[i].ptr, ports[i]->BufferSize());
-            ports[i]->output_ready = true;
+            {
+                std::unique_lock lock{ports[i]->mutex};
+                if (ports[i]->closing || !ports[i]->output_buffer) {
+                    LOG_DEBUG(Lib_AudioOut, "Port closed before buffer copy");
+                    return ORBIS_AUDIO_OUT_ERROR_NOT_OPENED;
+                }
+                std::memcpy(ports[i]->output_buffer, param[i].ptr, ports[i]->BufferSize());
+                ports[i]->output_ready = true;
+            }
+            ports[i]->output_cv.notify_all();
         }
     }
 
@@ -724,9 +768,15 @@ s32 PS4_SYSV_ABI sceAudioOutSetVolume(s32 handle, s32 flag, s32* vol) {
         return ORBIS_AUDIO_OUT_ERROR_INVALID_POINTER;
     }
 
-    if (*vol > ORBIS_AUDIO_OUT_VOLUME_0DB) {
-        LOG_ERROR(Lib_AudioOut, "Invalid volume");
-        return ORBIS_AUDIO_OUT_ERROR_INVALID_VOLUME;
+    const s32* check_vol = vol;
+    for (u32 i = 0; i < 8; ++i) {
+        if (flag & (1u << i)) {
+            if (*check_vol < 0 || *check_vol > ORBIS_AUDIO_OUT_VOLUME_0DB) {
+                LOG_ERROR(Lib_AudioOut, "Invalid volume");
+                return ORBIS_AUDIO_OUT_ERROR_INVALID_VOLUME;
+            }
+            ++check_vol;
+        }
     }
 
     // Get port with shared lock (read-only access to table)
@@ -743,31 +793,20 @@ s32 PS4_SYSV_ABI sceAudioOutSetVolume(s32 handle, s32 flag, s32* vol) {
 
     std::unique_lock lock{port->mutex};
 
-    // Set volumes based on flags
-    if (flag & ORBIS_AUDIO_VOLUME_FLAG_L_CH)
-        port->volume[0] = *vol;
-    if (flag & ORBIS_AUDIO_VOLUME_FLAG_R_CH)
-        port->volume[1] = *vol;
-    if (flag & ORBIS_AUDIO_VOLUME_FLAG_C_CH)
-        port->volume[2] = *vol;
-    if (flag & ORBIS_AUDIO_VOLUME_FLAG_LFE_CH)
-        port->volume[3] = *vol;
-    if (flag & ORBIS_AUDIO_VOLUME_FLAG_LS_CH)
-        port->volume[4] = *vol;
-    if (flag & ORBIS_AUDIO_VOLUME_FLAG_RS_CH)
-        port->volume[5] = *vol;
-    if (flag & ORBIS_AUDIO_VOLUME_FLAG_LE_CH)
-        port->volume[6] = *vol;
-    if (flag & ORBIS_AUDIO_VOLUME_FLAG_RE_CH)
-        port->volume[7] = *vol;
+    const s32* cur_vol = vol;
+    for (u32 i = 0; i < 8; ++i) {
+        if (flag & (1u << i)) {
+            port->volume[i] = *cur_vol++;
+        }
+    }
 
-    port->impl->SetVolume(port->volume);
+    ApplyPortVolumeLocked(*port);
 
     return ORBIS_OK;
 }
 
 s32 PS4_SYSV_ABI sceAudioOutSetMixLevelPadSpk(s32 handle, s32 mixLevel) {
-    LOG_INFO(Lib_AudioOut, "(STUBBED) called");
+    LOG_DEBUG(Lib_AudioOut, "called, handle={:#x}, mixLevel={}", handle, mixLevel);
     if (lazy_init.load(std::memory_order_relaxed) == 0 || audio == nullptr) {
         LOG_ERROR(Lib_AudioOut, "audio is not init");
         return ORBIS_AUDIO_OUT_ERROR_NOT_INIT;
@@ -784,7 +823,7 @@ s32 PS4_SYSV_ABI sceAudioOutSetMixLevelPadSpk(s32 handle, s32 mixLevel) {
         return ORBIS_AUDIO_OUT_ERROR_INVALID_PORT_TYPE;
     }
 
-    if (mixLevel > ORBIS_AUDIO_OUT_VOLUME_0DB) {
+    if (mixLevel < 0 || mixLevel > ORBIS_AUDIO_OUT_VOLUME_0DB) {
         LOG_ERROR(Lib_AudioOut, "Invalid mix level");
         return ORBIS_AUDIO_OUT_ERROR_INVALID_MIXLEVEL;
     }
@@ -802,7 +841,7 @@ s32 PS4_SYSV_ABI sceAudioOutSetMixLevelPadSpk(s32 handle, s32 mixLevel) {
 
     std::unique_lock lock{port->mutex};
     port->mixLevelPadSpk = mixLevel;
-    // TODO: Apply mix level to backend
+    ApplyPortVolumeLocked(*port);
 
     return ORBIS_OK;
 }

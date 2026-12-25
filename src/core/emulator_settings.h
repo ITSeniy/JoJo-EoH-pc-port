@@ -780,8 +780,8 @@ public:
     SETTING_FORWARD_BOOL(m_gpu, DirectMemoryAccessEnabled, direct_memory_access_enabled)
     SETTING_FORWARD_BOOL_READONLY(m_gpu, PatchShaders, patch_shaders)
     SETTING_FORWARD_BOOL(m_gpu, UserfaultfdTracking, userfaultfd)
-    SETTING_FORWARD_BOOL_READONLY(m_gpu, InlineFetchShader, inline_fetch_shader)
-    SETTING_FORWARD_BOOL_READONLY(m_gpu, FastShaderMath, fast_shader_math)
+    SETTING_FORWARD_BOOL(m_gpu, InlineFetchShader, inline_fetch_shader)
+    SETTING_FORWARD_BOOL(m_gpu, FastShaderMath, fast_shader_math)
     SETTING_FORWARD(m_gpu, SubmitDrawInterval, submit_draw_interval)
 
     u32 GetVblankFrequency() {

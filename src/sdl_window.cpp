@@ -28,6 +28,7 @@
 #include "input/controller.h"
 #include "input/input_handler.h"
 #include "input/input_mouse.h"
+#include "launcher/jojo_launcher.h"
 #include "sdl_window.h"
 #include "video_core/renderdoc.h"
 
@@ -99,11 +100,7 @@ static Uint32 SDLCALL PollControllerLightColour(void* userdata, SDL_TimerID time
 WindowSDL::WindowSDL(s32 width_, s32 height_, Input::GameControllers* controllers_,
                      std::string_view window_title)
     : width{width_}, height{height_}, controllers{controllers_} {
-#ifdef _WIN32
-    _putenv("SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD=1");
-    _putenv("SDL_GAMECONTROLLER_IGNORE_DEVICES=");
-    _putenv("SDL_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT=");
-#endif
+    SDL_SetHint("SDL_JOYSTICK_ALLOW_STEAM_VIRTUAL_GAMEPAD", "1");
     SDL_SetHint("SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD", "1");
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
     SDL_SetHint(SDL_HINT_XINPUT_ENABLED, "1");
@@ -165,7 +162,7 @@ WindowSDL::WindowSDL(s32 width_, s32 height_, Input::GameControllers* controller
     // the cached size so the first swapchain and the splashscreen use the real drawable size.
     SDL_GetWindowSizeInPixels(window, &width, &height);
 
-    SDL_InitSubSystem(SDL_INIT_GAMEPAD);
+    SDL_InitSubSystem(SDL_INIT_GAMEPAD | SDL_INIT_JOYSTICK);
 
 #if defined(SDL_PLATFORM_WIN32)
     window_info.type = WindowSystemType::Windows;
@@ -251,6 +248,10 @@ void WindowSDL::WaitEvent() {
     case SDL_EVENT_MOUSE_WHEEL_OFF:
     case SDL_EVENT_KEY_DOWN:
     case SDL_EVENT_KEY_UP:
+        if (event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_MOUSE_BUTTON_DOWN ||
+            event.type == SDL_EVENT_MOUSE_WHEEL) {
+            JoJoLauncher::NotifyActiveInputDevice("Keyboard");
+        }
         OnKeyboardMouseInput(&event);
         break;
     case SDL_EVENT_GAMEPAD_ADDED:
@@ -264,6 +265,21 @@ void WindowSDL::WaitEvent() {
     case SDL_EVENT_GAMEPAD_TOUCHPAD_UP:
     case SDL_EVENT_GAMEPAD_TOUCHPAD_MOTION:
     case SDL_EVENT_GAMEPAD_SENSOR_UPDATE:
+        if (event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN ||
+            (event.type == SDL_EVENT_GAMEPAD_AXIS_MOTION &&
+             (event.gaxis.value > 12000 || event.gaxis.value < -12000))) {
+            const SDL_JoystickID jid = (event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN)
+                                           ? event.gbutton.which
+                                           : event.gaxis.which;
+            SDL_Gamepad* gp = SDL_GetGamepadFromID(jid);
+            const SDL_GamepadType gp_type = gp ? SDL_GetGamepadType(gp) : SDL_GAMEPAD_TYPE_STANDARD;
+            if (gp_type == SDL_GAMEPAD_TYPE_PS3 || gp_type == SDL_GAMEPAD_TYPE_PS4 ||
+                gp_type == SDL_GAMEPAD_TYPE_PS5) {
+                JoJoLauncher::NotifyActiveInputDevice("PlayStation");
+            } else {
+                JoJoLauncher::NotifyActiveInputDevice("Xbox");
+            }
+        }
         OnGamepadEvent(&event);
         break;
     case SDL_EVENT_QUIT:
@@ -355,10 +371,17 @@ void WindowSDL::WaitEvent() {
 }
 
 void WindowSDL::InitTimers() {
+    if (controllers) {
+        controllers->TryOpenSDLControllers();
+    }
     for (int i = 0; i < 4; ++i) {
         SDL_AddTimer(4, &PollController, (*controllers)[i]);
     }
     SDL_AddTimer(33, Input::MousePolling, (void*)(*controllers)[0]);
+    if (JoJoLauncher::ShouldAutoCaptureMouseCamera()) {
+        SDL_SetWindowRelativeMouseMode(this->GetSDLWindow(),
+                                       Input::ToggleMouseModeTo(Input::MouseMode::Joystick));
+    }
 }
 
 void WindowSDL::RequestKeyboard() {
@@ -425,10 +448,7 @@ void WindowSDL::OnGamepadEvent(const SDL_Event* event) {
     const bool is_button_event = (event->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN ||
                                   event->type == SDL_EVENT_GAMEPAD_BUTTON_UP);
 
-    if (is_button_event &&
-        (event->gbutton.button == SDL_GAMEPAD_BUTTON_TOUCHPAD ||
-         event->gbutton.button == SDL_GAMEPAD_BUTTON_BACK ||
-         event->gbutton.button == SDL_GAMEPAD_BUTTON_MISC1)) {
+    if (is_button_event && event->gbutton.button == SDL_GAMEPAD_BUTTON_TOUCHPAD) {
         u8 idx = controllers->GetGamepadIndexFromJoystickId(event->gbutton.which);
         if (idx < 5) {
             (*controllers)[idx]->Button(OrbisPadButtonDataOffset::TouchPad, input_down);
